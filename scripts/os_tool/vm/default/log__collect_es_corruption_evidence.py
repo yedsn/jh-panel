@@ -26,9 +26,12 @@ KERNEL_ERRORS = (
     r'sd .*?(?:reset|offline|reject|sense key|medium error)|device.?mapper.*(?:error|fail)|'
     r'ext[234]-fs.*(?:error|abort|corrupt|read-only)|xfs.*(?:error|corrupt|shutdown)|'
     r'btrfs.*(?:error|corrupt|checksum)|zfs.*(?:error|fault)|md[0-9].*(?:degrad|fail)|'
-    r'machine check|hardware error|edac.*(?:error|ecc)|out of memory|oom-kill|killed process'
+    r'machine check|hardware error|edac.*(?:error|ecc)|out of memory|oom-kill|killed process|'
+    r'nfs[0-9]?.*(?:not responding|timed out|timeout|stale|reclaim|recover|error|server .*ok)|'
+    r'stale file handle|sunrpc.*(?:fail|timeout|timed out|disconnect|error)'
 )
-POWER_EVENTS = r'systemd-shutdown|shutting down|reboot:|linux version|unexpected shutdown|power fail|on battery|ups.*(?:battery|power)|watchdog.*(?:reset|reboot)'
+POWER_EVENTS = r'systemd-shutdown|shutting down|reached target shutdown|power fail|on battery|unexpected shutdown|reboot|watchdog'
+ES_FILE_ENDINGS = ('.log', '.log.gz', '_server.json', '_server.json.gz')
 TIMESTAMP = re.compile(r'^(?:\[|\{\s*"@timestamp"\s*:\s*")?(\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:[.,]\d+)?(?:Z|[+-]\d{2}:?\d{2})?)')
 SENSITIVE = re.compile(r'(?i)("?(?:password|passwd|authorization|api[_-]?key|access[_-]?token|secret)"?\s*[:=]\s*).*$')
 
@@ -125,6 +128,33 @@ def save_excerpts(report, name, lines, since, until, pattern):
     return count
 
 
+def collect_container_files(report, container, since, until, pattern):
+    log_dir = '/usr/share/elasticsearch/logs'
+    code, listing, error = run(['docker', 'exec', container, 'find', log_dir, '-maxdepth', '1',
+                                '-type', 'f', '-printf', '%T@\t%p\n'])
+    report.write(f'\n--- Docker {container} 容器内文件日志 ---\n')
+    if code:
+        report.write(f'无法枚举容器内日志（退出码 {code}） {redact(error)}\n')
+        return 0
+    files = []
+    for line in listing.splitlines():
+        modified, _, path = line.partition('\t')
+        if path.startswith(log_dir + '/') and path.endswith(ES_FILE_ENDINGS):
+            files.append((modified, path))
+    report.write(f'找到 {len(files)} 个文件，最多读取最新 8 个，每个文件读取末尾 12000 行。\n')
+    count = 0
+    for _, path in sorted(files, reverse=True)[:8]:
+        if path.endswith('.gz'):
+            command = ['bash', '-o', 'pipefail', '-c', 'gzip -cd -- "$1" | tail -n 12000', 'collect-es-log', path]
+        else:
+            command = ['tail', '-n', '12000', '--', path]
+        code, output, error = run(['docker', 'exec', container, *command], timeout=10)
+        count += save_excerpts(report, path, output.splitlines(), since, until, pattern)
+        if code:
+            report.write(f'读取 {path} 失败（退出码 {code}） {redact(error)}\n')
+    return count
+
+
 def main():
     parser = argparse.ArgumentParser(description='在 ES 节点收集分片损坏排查证据')
     parser.add_argument('--since', help='开始时间，默认最近 7 天，格式 YYYY-MM-DD 或 YYYY-MM-DD HH:MM:SS')
@@ -184,18 +214,20 @@ def main():
                 if not re.fullmatch(r'[a-zA-Z0-9][a-zA-Z0-9_.-]*', name):
                     report.write('跳过格式无法识别的容器名称。\n')
                     continue
-                template = ('name={{.Name}} driver={{.HostConfig.LogConfig.Type}} '
+                template = ('name={{.Name}} status={{.State.Status}} driver={{.HostConfig.LogConfig.Type}} '
                             'restarts={{.RestartCount}} oom={{.State.OOMKilled}} exit={{.State.ExitCode}} '
                             'started={{.State.StartedAt}} finished={{.State.FinishedAt}}\n'
                             '{{range .Mounts}}{{println .Destination .Source}}{{end}}')
                 _, mounts = save_command(report, f'Docker 容器 {name} 状态与挂载',
                                          ['docker', 'inspect', '--type', 'container', '--format', template, name])
+                logs_mounted = False
                 for row in mounts.splitlines()[1:]:
                     destination, _, source = row.partition(' ')
                     if source and destination == '/usr/share/elasticsearch/data':
                         data_paths.add(Path(source))
                     elif source and destination == '/usr/share/elasticsearch/logs':
                         log_paths.add(Path(source))
+                        logs_mounted = Path(source).is_dir()
                 code, logs, stderr = run(['docker', 'logs', '--timestamps', '--tail', '12000',
                                           '--since', since.isoformat(), '--until', until.isoformat(), name], timeout=25)
                 rows = (logs + '\n' + stderr).splitlines()
@@ -205,6 +237,9 @@ def main():
                     sources.add('Docker 日志')
                 if code:
                     report.write(f'[Docker 日志退出码 {code}] {redact(stderr.splitlines()[-1]) if stderr else ""}\n')
+                if not logs_mounted and ' status=running ' in mounts.partition('\n')[0]:
+                    if collect_container_files(report, name, since, until, es_pattern):
+                        sources.add('Docker 容器内文件日志')
         elif args.container:
             report.write('\n未找到 docker 命令，未读取指定容器。\n')
 
@@ -215,7 +250,7 @@ def main():
                     files[path] = path.stat().st_mtime
                 elif path.is_dir():
                     for file in path.iterdir():
-                        if file.name.endswith(('.log', '.log.gz', '_server.json', '_server.json.gz')) and file.is_file():
+                        if file.name.endswith(ES_FILE_ENDINGS) and file.is_file():
                             files[file] = file.stat().st_mtime
             except OSError as error:
                 report.write(f'扫描 {path} 失败 {redact(str(error))}\n')
@@ -233,19 +268,30 @@ def main():
 
         print('── 2. 内核异常、启动和关机记录 ──', flush=True)
         save_command(report, '可用的 journal 启动记录', ['journalctl', '--list-boots', '--no-pager', '--utc'])
+        save_command(report, '内核报告的当前系统启动时间（本地时间）', ['uptime', '-s'])
         save_command(report, '内核存储、文件系统、内存异常（最多 150 条，包含可查询的旧启动）',
                      [*journal, *window, '_TRANSPORT=kernel', '-g', '(?i)' + KERNEL_ERRORS, '-n', '150'])
-        save_command(report, '重启、关机、供电及 UPS 事件（最多 100 条）',
-                     [*journal, *window, '-g', '(?i)' + POWER_EVENTS, '-n', '100'])
+        save_command(report, '系统启动、关机及供电事件（最多 100 条）',
+                     [*journal, *window, '-u', 'systemd-logind.service', '-u', 'systemd-reboot.service',
+                      '-u', 'systemd-poweroff.service', '-u', 'nut-monitor.service', '-u', 'apcupsd.service',
+                      '--grep', '(?i)' + POWER_EVENTS, '-n', '100'])
         if shutil.which('last'):
             save_command(report, 'wtmp 重启和关机记录（最近 25 条）', ['last', '-x', '-F', '-n', '25', 'reboot', 'shutdown'])
 
         print('── 3. 数据目录及底层设备 ──', flush=True)
         save_command(report, '块设备与文件系统（当前）', ['lsblk', '-o', 'NAME,TYPE,SIZE,FSTYPE,MOUNTPOINT,MODEL,ROTA'])
+        nfs_data = False
         for path in sorted(data_paths):
             if path.is_dir():
-                save_command(report, f'数据路径 {path} 的挂载', ['findmnt', '-T', str(path), '-o', 'TARGET,SOURCE,FSTYPE'])
+                code, mount = save_command(report, f'数据路径 {path} 的挂载',
+                                           ['findmnt', '-T', str(path), '-o', 'TARGET,SOURCE,FSTYPE'])
                 save_command(report, f'数据路径 {path} 的磁盘空间', ['df', '-hT', '--', str(path)])
+                if code == 0 and re.search(r'\bnfs4?\s*$', mount):
+                    nfs_data = True
+                    save_command(report, f'数据路径 {path} 的 NFS 挂载选项',
+                                 ['findmnt', '-n', '-T', str(path), '-o', 'OPTIONS'])
+        if nfs_data and shutil.which('nfsstat'):
+            save_command(report, 'NFS 客户端累计调用与重传统计（全机）', ['nfsstat', '-c', '-r'])
         if args.device and shutil.which('smartctl'):
             for device in args.device:
                 save_command(report, f'{device} 的 SMART 健康、属性及错误日志', ['smartctl', '-H', '-A', '-l', 'error', str(device)])
@@ -255,6 +301,8 @@ def main():
         report.write('\n==================== 采集结论 ====================\n')
         matched = '、'.join(sorted(sources)) if sources else '未匹配到 ES 损坏或恢复记录'
         report.write(f'ES 证据来源 {matched}\n')
+        if nfs_data:
+            report.write('ES 数据目录位于 NFS。请对照 NFS 服务端的存储池、磁盘及系统日志，客户端 SMART 无法反映服务端磁盘状态。\n')
         report.write('日志可能因轮转、权限、容器日志配置或非持久化 journal 而缺失。旧启动缺少关机记录时，仍需核对宿主机、UPS 或硬件日志。\n')
 
     print('\n==================== 采集完成 ====================')
