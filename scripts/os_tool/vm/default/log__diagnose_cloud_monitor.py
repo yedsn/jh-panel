@@ -10,11 +10,13 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import signal
 import ssl
 from stat import S_ISREG
 import subprocess
 import sys
+from tempfile import NamedTemporaryFile, TemporaryDirectory
 from time import monotonic, sleep, time
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote, urlsplit
@@ -40,8 +42,10 @@ SEND_ERRORS = re.compile(
 )
 BULK_ITEM_ERROR = re.compile(r'Bulk item insert failed \(i=\d+, status=(\d{3})\):\s*(.*)', re.I | re.S)
 SHARD_REFERENCE = re.compile(r'^\[([a-z0-9._-]{1,200})\]\[(\d{1,9})\]')
-SHARD_CORRUPTION = re.compile(r'corrupt_?index_?exception|translog_?corrupted_?exception', re.I)
+SHARD_CORRUPTION = re.compile(r'corrupt_?index_?exception|translog_?corrupted_?exception|read past EOF', re.I)
 MONITOR_DATA_STREAMS = 'host-debian-*,host-pve-*,host-monitor-task-event'
+KIBANA_TASK_INDEX = '.kibana_task_manager'
+MONTH_PATTERN = '%{+yyyy.MM}'
 ANSI_STYLES = {'heading': '1;36', '正常': '1;32', '异常': '1;31', '待确认': '1;33'}
 
 
@@ -433,7 +437,7 @@ def primary_allocation(connection, index, shard):
     return es_request(connection, '/_cluster/allocation/explain?filter_path=current_state,'
                       'can_allocate,allocate_explanation,unassigned_info.reason,unassigned_info.details,'
                       'node_allocation_decisions.node_name,node_allocation_decisions.deciders,'
-                      'node_allocation_decisions.store.store_exception',
+                      'node_allocation_decisions.store.in_sync,node_allocation_decisions.store.store_exception',
                       {'index': index, 'shard': shard, 'primary': True})
 
 
@@ -441,6 +445,33 @@ def shard_corruption(allocation):
     details = allocation.get('unassigned_info', {}).get('details')
     errors = [node.get('store', {}).get('store_exception') for node in allocation.get('node_allocation_decisions', [])]
     return SHARD_CORRUPTION.search(json.dumps([details, errors]))
+
+
+def unavailable_primaries(connection, index):
+    rows, error = es_request(connection, f'/_cat/shards/{quote(index, safe="")}'
+                             '?format=json&h=shard,prirep,state', timeout=8, response_type=list)
+    if error is not None:
+        return None
+    return [int(row['shard']) for row in rows if row.get('prirep') == 'p' and row.get('state') == 'UNASSIGNED']
+
+
+def lost_primary(allocation):
+    if allocation.get('current_state') != 'unassigned':
+        return False
+    decision = allocation.get('can_allocate')
+    if decision == 'no_valid_shard_copy':
+        return True
+    stores = [node.get('store', {}) for node in allocation.get('node_allocation_decisions', [])]
+    return decision == 'no' and bool(shard_corruption(allocation)) and not any(
+        store.get('in_sync') and not store.get('store_exception') for store in stores
+    )
+
+
+def confirm_repair(message):
+    try:
+        return sys.stdin.isatty() and input(f'{message}[y/N] ').strip().lower() in ('y', 'yes')
+    except EOFError:
+        return False
 
 
 def write_index_health(connection, index):
@@ -451,21 +482,18 @@ def write_index_health(connection, index):
     return result.get('indices', {}).get(index)
 
 
-def batch_repair(config, allow_rollover):
+def repair_monitor_streams(connection, allow_rollover):
     section('ES 数据流批量检查')
     print(f'  扫描范围 {MONITOR_DATA_STREAMS}')
-    es = config_block(config_block(config, 'output'), 'elasticsearch', 2)
     path = f'/_data_stream/{MONITOR_DATA_STREAMS}?filter_path=data_streams.name,data_streams.indices.index_name'
-    error = '没有可查询的 ES 地址'
-    for connection in es_connections(es):
-        data, error = es_request(connection, path, timeout=15)
-        if error is None:
-            break
+    data, error = es_request(connection, path, timeout=15)
+    if error == 404 or (error is None and 'data_streams' not in data and not data):
+        status_line('待确认', '当前凭据可见范围内没有匹配的数据流。')
+        return 0
     if error is not None or 'data_streams' not in data:
         status_line('异常', f'无法列出监控数据流（{error or "响应缺少数据流列表"}）。请核对 ES 地址和数据流读取权限。')
         return 1
 
-    print(f'  Elasticsearch {connection[2]}')
     streams = {item['name']: item['indices'][-1]['index_name'] for item in data['data_streams'] if item.get('indices')}
     if not streams:
         status_line('待确认', '当前凭据可见范围内没有匹配的数据流。')
@@ -489,18 +517,14 @@ def batch_repair(config, allow_rollover):
             status_line('待确认', f'{name} 的当前写入索引 {index} 未返回健康状态。')
             unresolved += 1
             continue
-        rows, error = es_request(connection, f'/_cat/shards/{quote(index, safe="")}'
-                                 '?format=json&h=shard,prirep,state', timeout=8, response_type=list)
-        if error is not None:
+        primaries = unavailable_primaries(connection, index)
+        if primaries is None:
             status_line('待确认', f'{name} 的当前写入索引 {index} 为 red，无法读取分片。')
             unresolved += 1
             continue
-        primaries = [int(row['shard']) for row in rows if row.get('prirep') == 'p' and row.get('state') == 'UNASSIGNED']
         for shard in primaries:
             allocation, error = primary_allocation(connection, index, shard)
-            if error is None and allocation.get('current_state') == 'unassigned' and (
-                allocation.get('can_allocate') == 'no_valid_shard_copy' or shard_corruption(allocation)
-            ):
+            if error is None and lost_primary(allocation):
                 candidates[name] = (index, shard)
                 status_line('异常', f'{name} 的当前写入索引 {index}，主分片 {shard} 损坏或没有有效副本。')
                 break
@@ -516,11 +540,7 @@ def batch_repair(config, allow_rollover):
         print('  如需集中切换以上数据流，在终端重新运行 --batch-repair --apply。')
         return 0
     print('  确认后逐个 rollover，保留历史索引。')
-    try:
-        confirmed = input('确认切换上面列出的数据流？[y/N] ').strip().lower() in ('y', 'yes')
-    except EOFError:
-        confirmed = False
-    if not confirmed:
+    if not confirm_repair('确认切换上面列出的数据流？'):
         print('  已跳过写入切换。')
         return 0
 
@@ -538,9 +558,7 @@ def batch_repair(config, allow_rollover):
             status_line('待确认', f'{name} 的当前写入索引不再确认为 red，跳过。')
             continue
         allocation, error = primary_allocation(connection, old, shard)
-        if error is not None or allocation.get('current_state') != 'unassigned' or not (
-            allocation.get('can_allocate') == 'no_valid_shard_copy' or shard_corruption(allocation)
-        ):
+        if error is not None or not lost_primary(allocation):
             status_line('待确认', f'{name} 的主分片状态已变化或无法复核，跳过。')
             continue
         rollover, error = es_request(connection, f'/{quote(name, safe="")}/_rollover?wait_for_active_shards=1&timeout=30s',
@@ -553,6 +571,310 @@ def batch_repair(config, allow_rollover):
             status_line('待确认', f'{name} 的切换结果待核对（{detail}）。先查 {stream_path} 再决定是否重试。')
     print(f'\n  已确认切换且主分片就绪 {verified} / {len(candidates)} 个。复查对应主机采样是否入库。')
     return 0 if verified == len(candidates) and not unresolved else 1
+
+
+def default_filebeat_target(es):
+    routes = config_block(es, 'indices', 4)
+    if routes and any(not re.search(r'^      when:', rule, re.M)
+                      for rule in re.split(r'^    - ', routes, flags=re.M)[1:]):
+        return None  # An unconditional rule already handles unmatched events.
+    index = config_value(es, 'index', 4)
+    if not index or index == 'filebeat-%{[agent.version]}':
+        code, version = run(['filebeat', 'version'])
+        match = re.match(r'filebeat version (8\.[0-9]+\.[0-9]+)\b', version)
+        return f'filebeat-{match[1]}' if code == 0 and match else None
+    return index if re.fullmatch(r'filebeat-8\.[0-9]+\.[0-9]+', index) else None
+
+
+def recovery_route(exported, es):
+    template = config_block(config_block(exported, 'setup'), 'template', 2)
+    match = re.fullmatch(r'(host-(?:pve|debian)-[a-z0-9-]+)-\*', config_value(template, 'pattern', 4))
+    if match:
+        return match[1] + '-filebeat-recovery-' + MONTH_PATTERN
+    # Some installations manage the template on ES, not in filebeat.yml.
+    routes = config_block(es, 'indices', 4)
+    prefixes = set(re.findall(r'^    - index: (host-(?:pve|debian)-[a-z0-9-]+)-system-status-%\{\+yyyy\.MM\}$',
+                              routes, re.M))
+    if len(prefixes) == 1:
+        return prefixes.pop() + '-filebeat-recovery-' + MONTH_PATTERN
+    return None
+
+
+def append_recovery_route(config, route, *, exported=False):
+    # Preserve block-style YAML byte for byte apart from the inserted rule.
+    roots = re.compile(r'^output\.elasticsearch:[ \t]*(?:#.*)?$|^output:[ \t]*(?:#.*)?$', re.M)
+    lines = config.splitlines(keepends=True)
+    outputs = []
+    parent = ''
+    for i, line in enumerate(lines):
+        if re.match(r'^[^\s#]', line):
+            parent = line.rstrip()
+            if roots.fullmatch(parent) and parent.startswith('output.elasticsearch:'):
+                outputs.append((i, 0))
+        elif roots.fullmatch(parent) and parent.startswith('output:') and re.fullmatch(
+            r'  elasticsearch:[ \t]*(?:#[^\r\n]*)?\s*', line
+        ):
+            outputs.append((i, 2))
+    if len(outputs) != 1:
+        raise ValueError('不能安全识别 Filebeat 的 Elasticsearch 配置块，请手动追加兜底规则。')
+    start, output_indent = outputs[0]
+    rows = [(i, len(line) - len(line.lstrip(' '))) for i, line in enumerate(lines) if i > start
+            and line.strip() and not line.lstrip().startswith('#')]
+    end = next((i for i, indent in rows if indent <= output_indent), len(lines))
+    keys = [(i, indent) for i, indent in rows if i < end and not lines[i].lstrip().startswith('-')]
+    key_indent = min((indent for _, indent in keys), default=output_indent + 2)
+    indices = [i for i, indent in keys if indent == key_indent and re.match(r'^ *indices:', lines[i])]
+    if len(indices) > 1 or (indices and not re.fullmatch(r' *indices:[ \t]*(?:#[^\r\n]*)?\s*', lines[indices[0]])):
+        raise ValueError('Filebeat indices 不是可安全追加的块式列表，请手动追加兜底规则。')
+    if indices:
+        start = indices[0]
+        end = next((i for i, indent in keys if i > start and indent <= key_indent), end)
+        item_indent = min((indent for i, indent in rows if start < i < end and re.match(r'^ *-\s', lines[i])),
+                          default=key_indent + 2)
+    else:
+        # Exported mappings are sorted; insert before the first later key.
+        if exported:
+            end = next((i for i, indent in keys if indent == key_indent and lines[i].strip().split(':', 1)[0] > 'indices'), end)
+        item_indent = key_indent if exported else key_indent + 2
+    while end > start + 1 and (not lines[end - 1].strip() or lines[end - 1].lstrip().startswith('#')):
+        end -= 1
+    newline = '\r\n' if '\r\n' in config else '\n'
+    before = ''.join(lines[:end])
+    if before and not before.endswith('\n'):
+        before += newline
+    if not indices:
+        before += ' ' * key_indent + 'indices:' + newline
+    value = route if exported else json.dumps(route)
+    return before + ' ' * item_indent + f'- index: {value}' + newline + ''.join(lines[end:])
+
+
+def apply_filebeat_route(config_path, options, exported, route):
+    if config_path.is_symlink() or not config_path.is_file():
+        raise ValueError('仅自动修改普通 Filebeat 配置文件，请检查路径后手动切换。')
+    original = config_path.read_bytes()
+    changed = append_recovery_route(original.decode(), route).encode()
+    with TemporaryDirectory(prefix='.filebeat-recovery-', dir=config_path.parent) as work:
+        candidate = Path(work) / config_path.name
+        candidate.write_bytes(changed)
+        candidate.chmod(0o600)
+        candidate_options = ['-c', str(candidate), *options[2:]]
+        code, _ = run(['filebeat', 'test', 'config', *candidate_options])
+        if code:
+            raise ValueError('候选配置校验失败，原配置未更改。')
+        code, updated = run(['filebeat', 'export', 'config', *candidate_options])
+        expected = append_recovery_route(exported, route, exported=True)
+        if code or updated.splitlines() != expected.splitlines():
+            raise ValueError('候选配置未通过对比（预期仅新增兜底索引），原配置未更改。')
+        if config_path.is_symlink() or config_path.read_bytes() != original:
+            raise ValueError('Filebeat 配置在检查期间有变动，跳过切换。')
+        info = config_path.stat()
+        with NamedTemporaryFile(prefix=f'{config_path.name}.bak.', dir=config_path.parent, delete=False) as backup:
+            backup.write(original)
+        print(f'  原配置备份：{backup.name}（仅 root 可读）')
+        rollback = Path(work) / 'original'
+        rollback.write_bytes(original)
+        for path in (candidate, rollback):
+            os.chown(path, info.st_uid, info.st_gid)
+            shutil.copystat(config_path, path)
+        os.replace(candidate, config_path)
+        code, output = run(['systemctl', 'restart', 'filebeat.service'], timeout=45)
+        active, _ = run(['systemctl', 'is-active', '--quiet', 'filebeat.service'])
+        if code == active == 0:
+            return True
+        print_output(output)
+        if config_path.is_symlink() or config_path.read_bytes() != changed:
+            raise ValueError(f'Filebeat 重启失败且配置已被其他进程修改，请核对备份 {backup.name}。')
+        os.replace(rollback, config_path)
+        code, output = run(['systemctl', 'restart', 'filebeat.service'], timeout=45)
+        active, _ = run(['systemctl', 'is-active', '--quiet', 'filebeat.service'])
+        if code or active:
+            print_output(output)
+            status_line('异常', f'已恢复原配置，但 Filebeat 未确认启动。请检查服务，备份 {backup.name}。')
+        else:
+            status_line('异常', '切换后重启失败，已恢复原配置及 Filebeat 服务。')
+        return False
+
+
+def filebeat_recovery_preflight(connection, target):
+    index = quote(target, safe='')
+    template, error = es_request(connection, f'/_index_template/_simulate_index/{index}', method='POST')
+    if error is not None or 'template' not in template:
+        return f'无法确认新索引匹配的模板（{error or "未命中模板"}）'
+    privileges, error = es_request(connection, '/_security/user/_has_privileges', {
+        'index': [{'names': [target], 'privileges': ['create_doc', 'auto_configure', 'create_index']}],
+    })
+    flags = (privileges or {}).get('index', {}).get(target, {})
+    if error is not None or not flags.get('create_doc') or not (flags.get('auto_configure') or flags.get('create_index')):
+        return f'无法确认 Filebeat 账号具备新索引的写入与自动创建权限（{error or "权限不足"}）'
+    cluster, error = es_request(connection, '/_cluster/state/blocks?filter_path=blocks.global')
+    if error is not None or any(set(block.get('levels', ())) & {'write', 'metadata_write'}
+                                for block in cluster.get('blocks', {}).get('global', {}).values()):
+        return f'无法排除 ES 集群写入或元数据限制（{error or "集群存在限制"}）'
+    resolved, error = es_request(connection, f'/_resolve/index/{index}?expand_wildcards=all')
+    if error not in (None, 404) or (resolved or {}).get('aliases'):
+        return f'无法确认新写入目标不是已有别名（{error or "存在同名别名"}）'
+    if any((resolved or {}).get(key) for key in ('indices', 'data_streams')):
+        health, error = es_request(connection, f'/_cluster/health/{index}?level=indices&timeout=3s')
+        if error is not None or health.get('timed_out') or health.get('status') not in ('green', 'yellow'):
+            return f'已存在的恢复目标主分片未确认就绪（{error or "健康检查未通过"}）'
+        settings, error = es_request(connection, f'/{index}/_settings?flat_settings=true&filter_path=*.settings.index.blocks.*')
+        if error is not None or any(str(item.get('settings', {}).get(f'index.blocks.{block}')).lower() == 'true'
+                                    for item in settings.values() for block in ('write', 'read_only', 'read_only_allow_delete')):
+            return f'无法排除已有恢复目标的写入限制（{error or "索引存在写入限制"}）'
+    return None
+
+
+def repair_filebeat_default(connection, exported, es, config_path, options, apply):
+    section('Filebeat 默认索引检查')
+    index = default_filebeat_target(es)
+    if index is None:
+        print('  没有识别到仍在使用的 Filebeat 8.x 默认兜底索引，跳过。')
+        return 0
+    path = quote(index, safe='')
+    resolved, error = es_request(connection, f'/_resolve/index/{path}?expand_wildcards=all')
+    if error == 404 or (error is None and not any(resolved.get(key) for key in ('indices', 'aliases', 'data_streams'))):
+        print(f'  未找到默认索引 {index}。')
+        return 0
+    if error is not None:
+        status_line('待确认', f'无法解析默认写入目标 {index}（{error}）。')
+        return 1
+    if not any(item.get('name') == index and not item.get('data_stream') for item in resolved.get('indices', [])):
+        print(f'  {index} 不是独立索引；如有写入故障，先核对其别名或数据流的当前写入索引。')
+        return 0
+    health = write_index_health(connection, index) or {}
+    if health.get('status') in ('green', 'yellow'):
+        status_line('正常', f'{index} 的主分片可用。')
+        return 0
+    primaries = unavailable_primaries(connection, index) if health.get('status') == 'red' else None
+    failed = []
+    for shard in primaries or []:
+        allocation, error = primary_allocation(connection, index, shard)
+        if error is None and lost_primary(allocation):
+            failed.append(shard)
+    if not failed:
+        status_line('待确认', f'{index} 尚未确认主分片损坏或无有效副本，不改写 Filebeat 路由。')
+        return 1
+    status_line('异常', f'{index} 主分片 {", ".join(map(str, failed))} 损坏或没有有效副本。')
+    route = recovery_route(exported, es)
+    if route is None:
+        status_line('待确认', '无法推断本机索引前缀。请按现有模板选择恢复索引，并在 indices 末尾追加无条件规则。')
+        return 1
+    target = route.replace(MONTH_PATTERN, datetime.now(timezone.utc).strftime('%Y.%m'))
+    print(f'  在 {config_path} 的 output.elasticsearch.indices 末尾追加：')
+    print(f'    - index: "{route}"')
+    print('  保留现有条件路由和旧索引；只切换本机未匹配事件的后续写入。历史数据优先从快照或健康离线副本恢复。')
+    preflight = filebeat_recovery_preflight(connection, target)
+    if preflight:
+        status_line('待确认', f'{preflight}。请管理员核对模板、写入权限和 ES 数据盘，再备份配置并手动追加。')
+        print('  filebeat test config -e 校验通过后，再重启 filebeat.service。')
+        return 1 if apply else 0
+    if not apply or not sys.stdin.isatty():
+        print('  如需实际切换，在 Filebeat 主机终端运行 --batch-repair --apply。')
+        return 0
+    print('  请先确认 ES 数据盘没有持续的 I/O 错误。确认后将备份配置、校验并重启本机 Filebeat。')
+    if not confirm_repair('已确认数据盘状态，切换本机 Filebeat 未匹配事件？'):
+        print('  已跳过 Filebeat 写入切换。')
+        return 0
+    process, paths = filebeat_process()
+    live_config = Path(paths.get('--path.config', '/etc/filebeat')) / paths.get('-c', 'filebeat.yml')
+    if process is None or live_config.resolve() != config_path.resolve():
+        status_line('待确认', '未确认运行中的 Filebeat 正在使用这份配置，跳过自动切换。')
+        return 1
+    latest, error = primary_allocation(connection, index, failed[0])
+    if error is not None or not lost_primary(latest):
+        status_line('待确认', '默认索引的主分片已恢复或无法复核，跳过 Filebeat 切换。')
+        return 1
+    target = route.replace(MONTH_PATTERN, datetime.now(timezone.utc).strftime('%Y.%m'))
+    preflight = filebeat_recovery_preflight(connection, target)
+    if preflight:
+        status_line('待确认', f'切换前复查未通过：{preflight}。')
+        return 1
+    if not apply_filebeat_route(config_path, options, exported, route):
+        return 1
+    status_line('正常', 'Filebeat 兜底路由已切换且服务正在运行；实际入库尚需核对。')
+    print('  journalctl -u filebeat.service -f：确认 acked > 0 且积压下降。')
+    print(f'  在 Kibana Dev Tools 查询新日志，确认主机和事件时间：GET /{target}/_search?size=5&sort=@timestamp:desc')
+    return 0
+
+
+def report_kibana_task_indices(connection):
+    section('Kibana 任务索引检查（只读）')
+    health, error = es_request(connection, f'/_cluster/health/{KIBANA_TASK_INDEX}*?level=indices&timeout=3s'
+                               '&expand_wildcards=open,hidden&allow_no_indices=true&ignore_unavailable=true'
+                               '&filter_path=timed_out,indices.*.status')
+    if error not in (None, 404) or (health or {}).get('timed_out'):
+        status_line('待确认', f'无法检查 Kibana 隐藏任务索引（{error or "超时"}）；请用有系统索引读取权限的账号复查。')
+        return 1
+    states = (health or {}).get('indices', {})
+    if not states:
+        status_line('待确认', '当前凭据可见范围内未找到 Kibana 任务索引。')
+        return 0
+    unhealthy = [(name, details) for name, details in sorted(states.items()) if details.get('status') not in ('green', 'yellow')]
+    if not unhealthy:
+        status_line('正常', f'已检查 {len(states)} 个 Kibana 任务索引，主分片可用。')
+        return 0
+    aliases, alias_error = es_request(connection, f'/_alias/{KIBANA_TASK_INDEX}*?expand_wildcards=open,hidden')
+    for index, details in unhealthy:
+        if details.get('status') != 'red':
+            status_line('待确认', f'{index} 未返回可识别的健康状态。')
+            continue
+        names = (aliases or {}).get(index, {}).get('aliases', {})
+        if index == KIBANA_TASK_INDEX or KIBANA_TASK_INDEX in names:
+            role = '当前任务索引'
+        elif names:
+            role = '仍绑定版本别名，核对 Kibana 版本与迁移状态'
+        elif alias_error not in (None, 404):
+            role = '无法确认别名归属'
+        else:
+            role = '未见任务别名，可能是历史索引'
+        status_line('异常', f'{index} 为 red（{role}）。')
+        primaries = unavailable_primaries(connection, index)
+        if not primaries:
+            status_line('待确认', '未取得未分配主分片，先核对 ES 节点和分片状态。')
+            continue
+        for shard in primaries:
+            allocation, error = primary_allocation(connection, index, shard)
+            if error is not None:
+                status_line('待确认', f'主分片 {shard} 的分配原因无法读取（{error}）。')
+                continue
+            if lost_primary(allocation):
+                status_line('异常', f'主分片 {shard} 损坏或没有有效副本。')
+                if role == '未见任务别名，可能是历史索引':
+                    print('  保留索引，先确认 Kibana 正常使用现有任务索引，无需为此切换当前任务。')
+                print('  优先找健康的离线节点副本。用 GET /_snapshot 列出仓库，再用 GET /_snapshot/<仓库>/_all 检查快照。')
+                print(f'  核对 feature_states 中的 kibana 是否包含 {index}，先在隔离集群验证。')
+                print('    仅在隔离集群：POST /_snapshot/<仓库>/<快照>/_restore')
+                print('    {"indices":"-*","include_global_state":false,"feature_states":["kibana"]}')
+                print('  恢复整个 Kibana 功能状态可能覆盖现有任务和其他 Kibana 对象，请先备份现状。')
+            else:
+                print(f'  主分片 {shard}：can_allocate={allocation.get("can_allocate", "未知")}。')
+                print_output(str(allocation.get('allocate_explanation', ''))[:500])
+                print('  优先处理节点、磁盘或分配限制；确认有健康副本后，可先模拟全局重试：')
+                print('    POST /_cluster/reroute?retry_failed=true&dry_run=true')
+                print('  核对模拟结果后再决定是否全局重试；这不是只针对 Kibana 的操作。')
+        print('  不自动 rollover、改别名、删除索引或分配空主分片。')
+        print('  恢复后核对任务别名和 Kibana 服务的 GET /api/task_manager/_health。')
+    return 1
+
+
+def batch_repair(exported, config_path, options, apply):
+    es = config_block(config_block(exported, 'output'), 'elasticsearch', 2)
+    for connection in es_connections(es):
+        health, error = es_request(connection, '/_cluster/health?timeout=3s&filter_path=status,timed_out')
+        if error is None and health.get('status') and not health.get('timed_out'):
+            break
+    else:
+        status_line('异常', '无法读取 ES 集群健康状态，请核对 ES 地址和监控权限。')
+        return 1
+    print(f'  Elasticsearch {connection[2]}')
+    streams = repair_monitor_streams(connection, apply)
+    kibana = report_kibana_task_indices(connection)
+    try:
+        filebeat = repair_filebeat_default(connection, exported, es, config_path, options, apply)
+    except (ValueError, OSError) as error:
+        status_line('异常', f'Filebeat 兜底切换未完成：{error}')
+        filebeat = 1
+    return int(bool(streams or kibana or filebeat))
 
 
 def query_status(config, path, event):
@@ -660,6 +982,12 @@ def bulk_item_summary(message):
 
 
 def shard_repair_steps(connection, index):
+    if re.fullmatch(r'filebeat-8\.[0-9]+\.[0-9]+', index):
+        return [f'检查 {index} 是否为本机 Filebeat 的独立默认索引，并查看匹配模板的兜底规则。\n'
+                '在 Filebeat 主机运行本脚本 --batch-repair；需要切换时再加 --apply。']
+    if index == KIBANA_TASK_INDEX or index.startswith(KIBANA_TASK_INDEX + '_'):
+        return [f'{index} 是 Kibana 任务索引。核对任务别名、健康副本和包含 kibana 功能状态的快照；'
+                '不要按普通日志索引 rollover。']
     # Resolve the owner from ES metadata instead of guessing from the .ds- name.
     resolved, error = es_request(connection, f'/_resolve/index/{quote(index, safe="")}'
                                  '?expand_wildcards=all&filter_path=indices.name,indices.data_stream')
@@ -791,7 +1119,7 @@ def report_unavailable_shards(connection, summaries, repair_steps=None):
             print('  主分片当前已启动。日志反映的是批量请求失败时的状态。')
             findings.append((f'{label} 写入时不可用，当前主分片已启动',
                              '复跑检测，确认 Filebeat 偏移推进，且新的采样已入库。'))
-        if repair_steps is not None and state == 'unassigned' and (corruption or allocation == 'no_valid_shard_copy'):
+        if repair_steps is not None and lost_primary(result):
             repair_steps.extend(shard_repair_steps(connection, index))
         for node in nodes[:5]:
             for decision in node.get('deciders', []):
@@ -1084,8 +1412,8 @@ def main():
     parser.add_argument('--file', type=Path, help='指定用于 ES 入库核对的主机状态文件')
     parser.add_argument('--es-check', action='store_true', help='强制执行 ES 写入端只读检查')
     parser.add_argument('--debug-capture', action='store_true', help='询问是否临时采集 Filebeat Elasticsearch 调试日志')
-    parser.add_argument('--batch-repair', action='store_true', help='集中检查当前 ES 集群中的监控数据流')
-    parser.add_argument('--apply', action='store_true', help='与 --batch-repair 同用，确认后切换写入索引')
+    parser.add_argument('--batch-repair', action='store_true', help='检查监控数据流、Filebeat 默认索引和 Kibana 任务索引')
+    parser.add_argument('--apply', action='store_true', help='与 --batch-repair 同用，分别确认数据流或 Filebeat 写入切换；Kibana 仅给出恢复指引')
     args = parser.parse_args()
     if args.apply and not args.batch_repair:
         parser.error('--apply 需要和 --batch-repair 一起使用')
@@ -1109,7 +1437,7 @@ def main():
             status_line('异常', '无法读取 Filebeat 的 ES 输出配置。')
             return 1
         try:
-            return batch_repair(exported, args.apply)
+            return batch_repair(exported, config, beat_options, args.apply)
         except (ValueError, OSError) as error:
             status_line('异常', str(error))
             return 1
