@@ -155,5 +155,77 @@ class BatchRepairTests(unittest.TestCase):
         self.assertIn('feature_states', output.getvalue())
 
 
+class DirectPrimaryTests(unittest.TestCase):
+    def test_es_host_mode_does_not_call_filebeat_or_require_root(self):
+        argv = [str(SCRIPT), '--es-primary', DEFAULT, '--es-url', 'http://127.0.0.1:9200']
+        with patch.object(MONITOR.sys, 'argv', argv), patch.object(MONITOR.os, 'geteuid', return_value=1000), \
+             patch.object(MONITOR, 'filebeat_process') as filebeat, \
+             patch.object(MONITOR, 'direct_es_connection', return_value=CONNECTION), \
+             patch.object(MONITOR, 'repair_es_primary', return_value=0) as repair:
+            self.assertEqual(MONITOR.main(), 0)
+            filebeat.assert_not_called()
+            repair.assert_called_once_with(CONNECTION, DEFAULT, False)
+
+    def test_corrupt_copy_never_submits_reroute(self):
+        with contextlib.redirect_stdout(io.StringIO()) as output, \
+             patch.object(MONITOR, 'es_request', side_effect=[
+                 ({'cluster_uuid': 'cluster'}, None), ({'indices': [{'name': DEFAULT}]}, None),
+             ]) as request, patch.object(MONITOR, 'write_index_health', return_value={'status': 'red'}), \
+             patch.object(MONITOR, 'unavailable_primaries', return_value=[0]), \
+             patch.object(MONITOR, 'primary_allocation', return_value=(CORRUPTED, None)):
+            self.assertEqual(MONITOR.repair_es_primary(CONNECTION, DEFAULT, True), 1)
+            self.assertEqual(request.call_count, 2)
+            self.assertIn('没有可安全重试的副本', output.getvalue())
+
+    def test_healthy_copy_retries_after_preview_and_confirmation(self):
+        healthy_copy = {'can_allocate': 'no', 'current_state': 'unassigned', 'node_allocation_decisions': [
+            {'store': {'in_sync': True}, 'deciders': [{'decision': 'NO', 'decider': 'max_retry'}]},
+        ]}
+        preview = {'state': {'routing_table': {'indices': {DEFAULT: {'shards': {
+            '0': [{'primary': True, 'state': 'INITIALIZING'}],
+        }}}}}}
+        responses = [
+            ({'cluster_uuid': 'cluster'}, None), ({'indices': [{'name': DEFAULT}]}, None), (preview, None),
+            ({'cluster_uuid': 'cluster'}, None), ({'acknowledged': True}, None),
+            ({'indices': {DEFAULT: {'status': 'yellow'}}}, None),
+        ]
+        with contextlib.redirect_stdout(io.StringIO()), patch.object(MONITOR, 'es_request', side_effect=responses) as request, \
+             patch.object(MONITOR, 'write_index_health', return_value={'status': 'red'}), \
+             patch.object(MONITOR, 'unavailable_primaries', return_value=[0]), \
+             patch.object(MONITOR, 'primary_allocation', return_value=(healthy_copy, None)) as explain, \
+             patch.object(MONITOR.sys.stdin, 'isatty', return_value=True), \
+             patch.object(MONITOR, 'confirm_repair', return_value=True):
+            self.assertEqual(MONITOR.repair_es_primary(CONNECTION, DEFAULT, True), 0)
+            self.assertEqual(explain.call_count, 2)
+        posts = [call.args[1] for call in request.call_args_list if call.kwargs.get('method') == 'POST']
+        self.assertIn('dry_run=true', posts[0])
+        self.assertEqual(posts[1], '/_cluster/reroute?retry_failed=true&metric=none')
+
+
+class RecoveryVerificationTests(unittest.TestCase):
+    def test_requires_all_three_signals_and_deduplicates_log_sources(self):
+        def entry(stamp, acked, active):
+            return {'@timestamp': stamp, 'monitoring': {'metrics': {'libbeat': {
+                'output': {'events': {'acked': acked}}, 'pipeline': {'events': {'active': active}},
+            }}}}
+
+        for output_ack, later_active, hit, result in [(5, 7, True, 0), (0, 7, True, 1), (5, 12, True, 1), (5, 7, False, 1)]:
+            with self.subTest(acked=output_ack, active=later_active, hit=hit), contextlib.redirect_stdout(io.StringIO()) as output, \
+                 patch.object(MONITOR, 'filebeat_process', return_value=(Path('/proc/123'), {})), \
+                 patch.object(MONITOR, 'monotonic', side_effect=[0, 1, 2, 3, 30, 30]), patch.object(MONITOR, 'sleep'), \
+                 patch.object(MONITOR, 'recent_filebeat_logs', return_value=[
+                     (100, 'journal', entry('t1', 0, 12)), (130, 'journal', entry('t2', output_ack, later_active)),
+                     (130, 'file', entry('t2', output_ack, later_active)),
+                 ]), patch.object(MONITOR, 'es_request', return_value=(
+                     {'hits': {'hits': [{'_source': {'@timestamp': 'new'}}] if hit else []}}, None,
+                 )) as request:
+                self.assertEqual(MONITOR.verify_filebeat_recovery(CONNECTION, 'test-logs-*', 'test-host', Path('/tmp'), 30), result)
+                self.assertEqual('已恢复' in output.getvalue(), result == 0)
+                if result == 0:
+                    self.assertIn('acked 增加 5', output.getvalue())
+                    self.assertIn('12 → 7', output.getvalue())
+                self.assertIn('test-host', str(request.call_args.args[2]))
+
+
 if __name__ == '__main__':
     unittest.main()

@@ -5,6 +5,7 @@ import argparse
 import base64
 from datetime import datetime, timedelta, timezone
 from fnmatch import fnmatchcase
+from getpass import getpass
 from glob import glob
 import json
 import os
@@ -769,7 +770,7 @@ def repair_filebeat_default(connection, exported, es, config_path, options, appl
         print('  filebeat test config -e 校验通过后，再重启 filebeat.service。')
         return 1 if apply else 0
     if not apply or not sys.stdin.isatty():
-        print('  如需实际切换，在 Filebeat 主机终端运行 --batch-repair --apply。')
+        print('  如需只切换本机兜底写入，在 Filebeat 主机终端运行 --filebeat-fallback --apply。')
         return 0
     print('  请先确认 ES 数据盘没有持续的 I/O 错误。确认后将备份配置、校验并重启本机 Filebeat。')
     if not confirm_repair('已确认数据盘状态，切换本机 Filebeat 未匹配事件？'):
@@ -791,9 +792,8 @@ def repair_filebeat_default(connection, exported, es, config_path, options, appl
         return 1
     if not apply_filebeat_route(config_path, options, exported, route):
         return 1
-    status_line('正常', 'Filebeat 兜底路由已切换且服务正在运行；实际入库尚需核对。')
-    print('  journalctl -u filebeat.service -f：确认 acked > 0 且积压下降。')
-    print(f'  在 Kibana Dev Tools 查询新日志，确认主机和事件时间：GET /{target}/_search?size=5&sort=@timestamp:desc')
+    status_line('待确认', 'Filebeat 兜底路由已切换且服务正在运行；尚未验收写入恢复。')
+    print(f'  请立即验收：本脚本 --verify-index {target} --host-id <日志中的本机主机名或ID>')
     return 0
 
 
@@ -857,15 +857,19 @@ def report_kibana_task_indices(connection):
     return 1
 
 
-def batch_repair(exported, config_path, options, apply):
-    es = config_block(config_block(exported, 'output'), 'elasticsearch', 2)
+def filebeat_es_connection(es):
+    last_error = '没有可用的 ES 地址'
     for connection in es_connections(es):
         health, error = es_request(connection, '/_cluster/health?timeout=3s&filter_path=status,timed_out')
         if error is None and health.get('status') and not health.get('timed_out'):
-            break
-    else:
-        status_line('异常', '无法读取 ES 集群健康状态，请核对 ES 地址和监控权限。')
-        return 1
+            return connection
+        last_error = error or '响应超时或缺少健康状态'
+    raise ValueError(f'无法读取 ES 集群健康状态（{last_error}），请核对 ES 地址和监控权限。')
+
+
+def batch_repair(exported, config_path, options, apply):
+    es = config_block(config_block(exported, 'output'), 'elasticsearch', 2)
+    connection = filebeat_es_connection(es)
     print(f'  Elasticsearch {connection[2]}')
     streams = repair_monitor_streams(connection, apply)
     kibana = report_kibana_task_indices(connection)
@@ -875,6 +879,174 @@ def batch_repair(exported, config_path, options, apply):
         status_line('异常', f'Filebeat 兜底切换未完成：{error}')
         filebeat = 1
     return int(bool(streams or kibana or filebeat))
+
+
+def direct_es_connection(endpoint, username, ca_file):
+    url = urlsplit(endpoint)
+    if (url.scheme not in ('http', 'https') or not url.hostname or url.username is not None
+            or url.query or url.fragment or url.port == 0 or any(c.isspace() for c in endpoint)):
+        raise ValueError('--es-url 必须是完整 HTTP(S) 地址，不要在 URL 中填写账号、密码、查询或片段。')
+    if ca_file and url.scheme != 'https':
+        raise ValueError('--es-ca 仅用于 HTTPS。')
+    api_key = os.environ.get('ES_API_KEY')
+    if username and api_key:
+        raise ValueError('--es-user 与 ES_API_KEY 请只选一种。')
+    if (username or api_key) and url.scheme == 'http' and url.hostname not in ('localhost', '127.0.0.1', '::1'):
+        raise ValueError('远程 ES 请使用受信任的 HTTPS；带凭据的 HTTP 只允许访问本机环回地址。')
+    headers = {'Content-Type': 'application/json'}
+    if api_key:
+        if not re.fullmatch(r'[A-Za-z0-9+/]+={0,2}', api_key):
+            raise ValueError('ES_API_KEY 请使用 Elasticsearch 返回的 encoded 值。')
+        headers['Authorization'] = 'ApiKey ' + api_key
+    elif username:
+        if not sys.stdin.isatty():
+            raise ValueError('--es-user 需要在终端输入密码；非交互运行可使用 ES_API_KEY。')
+        password = getpass('Elasticsearch 密码：')
+        headers['Authorization'] = 'Basic ' + base64.b64encode(f'{username}:{password}'.encode()).decode()
+    tls = ssl.create_default_context(cafile=ca_file)
+    return build_opener(NoRedirect(), HTTPSHandler(context=tls), ProxyHandler({})), headers, endpoint.rstrip('/')
+
+
+def repair_es_primary(connection, index, apply):
+    section('指定 Elasticsearch 主分片检查')
+    path = quote(index, safe='')
+    cluster, error = es_request(connection, '/?filter_path=cluster_name,cluster_uuid')
+    if error is not None or cluster.get('cluster_uuid') in (None, '', '_na_'):
+        status_line('异常', f'无法确认 Elasticsearch 集群身份（{error or "缺少集群标识"}）。')
+        return 1
+    print(f'  Elasticsearch {connection[2]}，集群 {cluster.get("cluster_name", "未知")}，UUID {cluster["cluster_uuid"]}')
+    resolved, error = es_request(connection, f'/_resolve/index/{path}?expand_wildcards=all')
+    if error is not None or [item.get('name') for item in resolved.get('indices', [])] != [index]:
+        status_line('异常', f'未确认 {index} 是实际索引（{error or "名称不存在或指向别名/数据流"}）。请指定实际或后备索引名。')
+        return 1
+    health = write_index_health(connection, index) or {}
+    if health.get('status') in ('green', 'yellow'):
+        status_line('正常', f'{index} 主分片已就绪；仍需在 Filebeat 主机核对日志写入。')
+        return 0
+    shards = unavailable_primaries(connection, index) if health.get('status') == 'red' else None
+    if not shards:
+        status_line('待确认', f'{index} 未取得未分配主分片，可能仍在初始化或健康检查未完成。')
+        return 1
+
+    def can_retry(shard):
+        info, error = primary_allocation(connection, index, shard)
+        if error is not None:
+            status_line('待确认', f'{index}[{shard}] 无法读取分配详情（{error}）。')
+            return False
+        decision = info.get('can_allocate', '未知')
+        print(f'  {index}[{shard}] 主分片 {info.get("current_state", "未知")}，can_allocate={decision}。')
+        if lost_primary(info):
+            print('  没有可安全重试的副本。优先找健康离线节点或快照；保留旧索引，必要时在 Filebeat 主机切换兜底写入。')
+            if index.startswith(KIBANA_TASK_INDEX):
+                print('  这是 Kibana 系统索引，核对快照的 kibana 功能状态，先在隔离集群验证。')
+            return False
+        for node in info.get('node_allocation_decisions', []):
+            store = node.get('store', {})
+            blocked = {item.get('decider') for item in node.get('deciders', []) if item.get('decision') in ('NO', 'THROTTLE')}
+            if store.get('in_sync') is True and not store.get('store_exception') and blocked == {'max_retry'}:
+                return info.get('current_state') == 'unassigned' and decision == 'no'
+        print('  未确认存在仅被重试次数限制拦住的健康副本；先检查节点、磁盘和分配规则。')
+        return False
+
+    checks = [can_retry(shard) for shard in shards]
+    if not all(checks):
+        return 1
+    if not apply:
+        print('  已发现可重试的健康副本。加 --apply 会先预演，再询问是否执行全局失败分配重试。')
+        return 1
+    if not sys.stdin.isatty():
+        status_line('待确认', '需在交互终端确认重试；未提交变更。')
+        return 1
+    retry = '/_cluster/reroute?retry_failed=true'
+    preview_path = retry + '&dry_run=true&metric=routing_table&filter_path=state.routing_table.indices.*.shards'
+    preview, error = es_request(connection, preview_path, method='POST', timeout=15)
+    routing = (preview or {}).get('state', {}).get('routing_table', {}).get('indices', {}).get(index, {}).get('shards', {})
+    if error is not None or not all(any(item.get('primary') is True and item.get('state') in ('INITIALIZING', 'STARTED')
+                                       for item in routing.get(str(shard), [])) for shard in shards):
+        status_line('待确认', f'预演未确认目标主分片能够分配（{error or "目标仍不可用"}）；未提交变更。')
+        return 1
+    print('  预演显示目标主分片可分配。ES 的重试范围是整个集群，其他失败分片也可能被重试；不会强制分配空分片或过期副本。')
+    if not confirm_repair(f'已检查数据盘及分配限制，确认在该集群重试 {index} 等失败分片？'):
+        print('  已跳过。')
+        return 1
+    latest, error = es_request(connection, '/?filter_path=cluster_uuid')
+    if error is not None or latest.get('cluster_uuid') != cluster['cluster_uuid'] or not all(can_retry(shard) for shard in shards):
+        status_line('待确认', '集群身份或分片分配状态发生变化；未提交变更。')
+        return 1
+    result, error = es_request(connection, retry + '&metric=none', method='POST', timeout=15)
+    if error is not None or not result.get('acknowledged'):
+        status_line('待确认', f'分配重试结果未知（{error or "未确认"}），请先重查分片状态。')
+        return 1
+    health, error = es_request(connection, f'/_cluster/health/{path}?level=indices&wait_for_status=yellow&timeout=20s'
+                               '&filter_path=timed_out,indices.*.status', timeout=25)
+    target_state = (health or {}).get('indices', {}).get(index, {}).get('status')
+    if error is None and not health.get('timed_out') and target_state in ('green', 'yellow'):
+        status_line('正常', f'{index} 主分片已就绪；请继续在 Filebeat 主机验证。')
+        return 0
+    status_line('待确认', '已提交分配重试，但主分片尚未确认就绪；请稍后只读复查。')
+    return 1
+
+
+def verify_filebeat_recovery(connection, index, host_id, log_dir, seconds):
+    section('Filebeat 写入恢复验收（只读）')
+    process, _ = filebeat_process()
+    if process is None:
+        status_line('异常', 'Filebeat 服务未运行。')
+        return 1
+    # Sample interval counters only within this invocation; never sum pre-restart metrics.
+    started = time()
+    since = datetime.fromtimestamp(started, timezone.utc).isoformat()
+    deadline = monotonic() + seconds
+    print(f'  最多观察 {seconds} 秒；查询 {index} 中主机 {host_id} 的新日志。', flush=True)
+    query = {
+        'size': 1, 'track_total_hits': False, '_source': ['@timestamp'],
+        'query': {'bool': {'filter': [
+            {'bool': {'should': [{'term': {field: host_id}} for field in ('host.host_id', 'host.name', 'agent.name')],
+                      'minimum_should_match': 1}},
+            {'range': {'@timestamp': {'gte': since}}},
+        ]}},
+        'sort': [{'@timestamp': {'order': 'desc', 'unmapped_type': 'date'}}],
+    }
+    search = f'/{quote(index, safe="*")}/_search?allow_partial_search_results=false'
+    acked, readings, declines, newest, query_error = 0, [], [], None, None
+    while monotonic() < deadline:
+        current, _ = filebeat_process()
+        if current != process:
+            status_line('待确认', '观察期间 Filebeat 进程发生变化，请重新开始验收。')
+            return 1
+        samples = {}
+        for stamp, _, entry in recent_filebeat_logs(log_dir, started, '(?i)non-zero metrics', deadline):
+            if not isinstance(entry, dict):
+                continue
+            libbeat = entry.get('monitoring', {}).get('metrics', {}).get('libbeat', {})
+            if not libbeat:
+                continue
+            pipeline = libbeat.get('pipeline', {})
+            active = pipeline.get('events', {}).get('active')
+            queue = pipeline.get('queue', {}).get('filled', {}).get('events')
+            samples[entry.get('@timestamp', stamp)] = (stamp, libbeat.get('output', {}).get('events', {}).get('acked', 0), active, queue)
+        readings = sorted(samples.values())
+        acked = sum(item[1] for item in readings)
+        declines = []
+        for label, column in (('管道活动事件', 2), ('队列事件', 3)):
+            values = [item[column] for item in readings if item[column] is not None]
+            if len(values) >= 2 and values[-1] < max(values):
+                declines.append((label, max(values), values[-1]))
+        if newest is None and monotonic() < deadline:
+            result, query_error = es_request(connection, search, query, timeout=min(4, max(0.1, deadline - monotonic())))
+            hits = (result or {}).get('hits', {}).get('hits', [])
+            if hits and not result.get('timed_out'):
+                newest = hits[0].get('_source', {}).get('@timestamp')
+        if acked > 0 and declines and newest:
+            status_line('正常', f'已恢复：观察期间 acked 增加 {acked}；' +
+                        '，'.join(f'{label} {before} → {after}' for label, before, after in declines) +
+                        f'；ES 已查到本机新日志（{newest}）。')
+            return 0
+        sleep(min(10, max(0, deadline - monotonic())))
+    status_line('待确认', f'尚未满足全部恢复标准：acked 增量 {acked}，指标样本 {len(readings)} 条；'
+                f'积压{"下降" if readings and declines else "未确认下降"}；'
+                f'ES 新日志 {newest or (f"查询失败（{query_error}）" if query_error else "未查到")}。')
+    return 1
 
 
 def query_status(config, path, event):
@@ -1412,11 +1584,38 @@ def main():
     parser.add_argument('--file', type=Path, help='指定用于 ES 入库核对的主机状态文件')
     parser.add_argument('--es-check', action='store_true', help='强制执行 ES 写入端只读检查')
     parser.add_argument('--debug-capture', action='store_true', help='询问是否临时采集 Filebeat Elasticsearch 调试日志')
-    parser.add_argument('--batch-repair', action='store_true', help='检查监控数据流、Filebeat 默认索引和 Kibana 任务索引')
-    parser.add_argument('--apply', action='store_true', help='与 --batch-repair 同用，分别确认数据流或 Filebeat 写入切换；Kibana 仅给出恢复指引')
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument('--batch-repair', action='store_true', help='检查监控数据流、Filebeat 默认索引和 Kibana 任务索引')
+    modes.add_argument('--es-primary', metavar='INDEX', help='在 ES 主机检查指定实际索引的主分片，不依赖 Filebeat')
+    modes.add_argument('--filebeat-fallback', action='store_true', help='只检查本机 Filebeat 默认索引和兜底切换，不处理其他数据流')
+    modes.add_argument('--verify-index', metavar='INDEX', help='在 Filebeat 主机验收，指定实际索引或以 * 结尾的索引前缀')
+    parser.add_argument('--apply', action='store_true', help='在相应修复模式下，交互确认后重试分配或切换写入')
+    parser.add_argument('--es-url', help='--es-primary 使用的 ES 地址，例如 http://127.0.0.1:9200')
+    parser.add_argument('--es-user', help='--es-primary 使用的 ES 用户，密码交互输入；也可用 ES_API_KEY 环境变量鉴权')
+    parser.add_argument('--es-ca', type=Path, help='--es-primary 使用的 HTTPS CA 证书文件')
+    parser.add_argument('--host-id', help='--verify-index 查询的 host.host_id、host.name 或 agent.name')
+    parser.add_argument('--wait-seconds', type=int, default=None, help='--verify-index 观察时长，默认 120 秒，范围 30–600 秒')
     args = parser.parse_args()
-    if args.apply and not args.batch_repair:
-        parser.error('--apply 需要和 --batch-repair 一起使用')
+    if args.apply and not (args.batch_repair or args.es_primary or args.filebeat_fallback):
+        parser.error('--apply 需要和 --batch-repair、--es-primary 或 --filebeat-fallback 一起使用')
+    if args.es_primary:
+        if not args.es_url or not re.fullmatch(r'[a-z0-9._-]{1,255}', args.es_primary) or args.es_primary in ('.', '..', '_all'):
+            parser.error('--es-primary 需要 --es-url 和单个实际索引名，不支持通配符或 _all')
+    elif args.es_url or args.es_user or args.es_ca:
+        parser.error('--es-url、--es-user、--es-ca 仅用于 --es-primary')
+    if args.verify_index:
+        if not args.host_id or not re.fullmatch(r'[a-z0-9._-]{1,255}\*?', args.verify_index) or args.verify_index in ('.', '..', '_all'):
+            parser.error('--verify-index 需要指定单个索引或以 * 结尾的前缀，以及 --host-id')
+        if args.wait_seconds is not None and not 30 <= args.wait_seconds <= 600:
+            parser.error('--wait-seconds 范围为 30–600 秒')
+    elif args.host_id is not None or args.wait_seconds is not None:
+        parser.error('--host-id 和 --wait-seconds 仅用于 --verify-index')
+    if args.es_primary:
+        try:
+            return repair_es_primary(direct_es_connection(args.es_url, args.es_user, args.es_ca), args.es_primary, args.apply)
+        except (ValueError, OSError, EOFError) as error:
+            status_line('异常', str(error) or '无法读取 ES 登录信息。')
+            return 1
     if os.geteuid() != 0:
         parser.error('请以 root 运行，以便读取 Filebeat 进程和 registry')
 
@@ -1431,13 +1630,20 @@ def main():
     ]
     if '--path.home' in paths:
         beat_options.extend(['--path.home', paths['--path.home']])
-    if args.batch_repair:
+    if args.batch_repair or args.filebeat_fallback or args.verify_index:
         status, exported = run(['filebeat', 'export', 'config', *beat_options])
         if status:
             status_line('异常', '无法读取 Filebeat 的 ES 输出配置。')
             return 1
         try:
-            return batch_repair(exported, config, beat_options, args.apply)
+            if args.batch_repair:
+                return batch_repair(exported, config, beat_options, args.apply)
+            es = config_block(config_block(exported, 'output'), 'elasticsearch', 2)
+            if args.filebeat_fallback:
+                return repair_filebeat_default(filebeat_es_connection(es), exported, es, config, beat_options, args.apply)
+            connection = filebeat_es_connection(es)
+            log_dir = Path(paths.get('--path.logs', '/var/log/filebeat'))
+            return verify_filebeat_recovery(connection, args.verify_index, args.host_id, log_dir, args.wait_seconds or 120)
         except (ValueError, OSError) as error:
             status_line('异常', str(error))
             return 1
