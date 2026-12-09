@@ -11,13 +11,11 @@ import json
 import os
 from pathlib import Path
 import re
-import shutil
 import signal
 import ssl
 from stat import S_ISREG
 import subprocess
 import sys
-from tempfile import NamedTemporaryFile, TemporaryDirectory
 from time import monotonic, sleep, time
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote, urlsplit
@@ -601,131 +599,7 @@ def recovery_route(exported, es):
     return None
 
 
-def append_recovery_route(config, route, *, exported=False):
-    # Preserve block-style YAML byte for byte apart from the inserted rule.
-    roots = re.compile(r'^output\.elasticsearch:[ \t]*(?:#.*)?$|^output:[ \t]*(?:#.*)?$', re.M)
-    lines = config.splitlines(keepends=True)
-    outputs = []
-    parent = ''
-    for i, line in enumerate(lines):
-        if re.match(r'^[^\s#]', line):
-            parent = line.rstrip()
-            if roots.fullmatch(parent) and parent.startswith('output.elasticsearch:'):
-                outputs.append((i, 0))
-        elif roots.fullmatch(parent) and parent.startswith('output:') and re.fullmatch(
-            r'  elasticsearch:[ \t]*(?:#[^\r\n]*)?\s*', line
-        ):
-            outputs.append((i, 2))
-    if len(outputs) != 1:
-        raise ValueError('不能安全识别 Filebeat 的 Elasticsearch 配置块，请手动追加兜底规则。')
-    start, output_indent = outputs[0]
-    rows = [(i, len(line) - len(line.lstrip(' '))) for i, line in enumerate(lines) if i > start
-            and line.strip() and not line.lstrip().startswith('#')]
-    end = next((i for i, indent in rows if indent <= output_indent), len(lines))
-    keys = [(i, indent) for i, indent in rows if i < end and not lines[i].lstrip().startswith('-')]
-    key_indent = min((indent for _, indent in keys), default=output_indent + 2)
-    indices = [i for i, indent in keys if indent == key_indent and re.match(r'^ *indices:', lines[i])]
-    if len(indices) > 1 or (indices and not re.fullmatch(r' *indices:[ \t]*(?:#[^\r\n]*)?\s*', lines[indices[0]])):
-        raise ValueError('Filebeat indices 不是可安全追加的块式列表，请手动追加兜底规则。')
-    if indices:
-        start = indices[0]
-        end = next((i for i, indent in keys if i > start and indent <= key_indent), end)
-        item_indent = min((indent for i, indent in rows if start < i < end and re.match(r'^ *-\s', lines[i])),
-                          default=key_indent + 2)
-    else:
-        # Exported mappings are sorted; insert before the first later key.
-        if exported:
-            end = next((i for i, indent in keys if indent == key_indent and lines[i].strip().split(':', 1)[0] > 'indices'), end)
-        item_indent = key_indent if exported else key_indent + 2
-    while end > start + 1 and (not lines[end - 1].strip() or lines[end - 1].lstrip().startswith('#')):
-        end -= 1
-    newline = '\r\n' if '\r\n' in config else '\n'
-    before = ''.join(lines[:end])
-    if before and not before.endswith('\n'):
-        before += newline
-    if not indices:
-        before += ' ' * key_indent + 'indices:' + newline
-    value = route if exported else json.dumps(route)
-    return before + ' ' * item_indent + f'- index: {value}' + newline + ''.join(lines[end:])
-
-
-def apply_filebeat_route(config_path, options, exported, route):
-    if config_path.is_symlink() or not config_path.is_file():
-        raise ValueError('仅自动修改普通 Filebeat 配置文件，请检查路径后手动切换。')
-    original = config_path.read_bytes()
-    changed = append_recovery_route(original.decode(), route).encode()
-    with TemporaryDirectory(prefix='.filebeat-recovery-', dir=config_path.parent) as work:
-        candidate = Path(work) / config_path.name
-        candidate.write_bytes(changed)
-        candidate.chmod(0o600)
-        candidate_options = ['-c', str(candidate), *options[2:]]
-        code, _ = run(['filebeat', 'test', 'config', *candidate_options])
-        if code:
-            raise ValueError('候选配置校验失败，原配置未更改。')
-        code, updated = run(['filebeat', 'export', 'config', *candidate_options])
-        expected = append_recovery_route(exported, route, exported=True)
-        if code or updated.splitlines() != expected.splitlines():
-            raise ValueError('候选配置未通过对比（预期仅新增兜底索引），原配置未更改。')
-        if config_path.is_symlink() or config_path.read_bytes() != original:
-            raise ValueError('Filebeat 配置在检查期间有变动，跳过切换。')
-        info = config_path.stat()
-        with NamedTemporaryFile(prefix=f'{config_path.name}.bak.', dir=config_path.parent, delete=False) as backup:
-            backup.write(original)
-        print(f'  原配置备份：{backup.name}（仅 root 可读）')
-        rollback = Path(work) / 'original'
-        rollback.write_bytes(original)
-        for path in (candidate, rollback):
-            os.chown(path, info.st_uid, info.st_gid)
-            shutil.copystat(config_path, path)
-        os.replace(candidate, config_path)
-        code, output = run(['systemctl', 'restart', 'filebeat.service'], timeout=45)
-        active, _ = run(['systemctl', 'is-active', '--quiet', 'filebeat.service'])
-        if code == active == 0:
-            return True
-        print_output(output)
-        if config_path.is_symlink() or config_path.read_bytes() != changed:
-            raise ValueError(f'Filebeat 重启失败且配置已被其他进程修改，请核对备份 {backup.name}。')
-        os.replace(rollback, config_path)
-        code, output = run(['systemctl', 'restart', 'filebeat.service'], timeout=45)
-        active, _ = run(['systemctl', 'is-active', '--quiet', 'filebeat.service'])
-        if code or active:
-            print_output(output)
-            status_line('异常', f'已恢复原配置，但 Filebeat 未确认启动。请检查服务，备份 {backup.name}。')
-        else:
-            status_line('异常', '切换后重启失败，已恢复原配置及 Filebeat 服务。')
-        return False
-
-
-def filebeat_recovery_preflight(connection, target):
-    index = quote(target, safe='')
-    template, error = es_request(connection, f'/_index_template/_simulate_index/{index}', method='POST')
-    if error is not None or 'template' not in template:
-        return f'无法确认新索引匹配的模板（{error or "未命中模板"}）'
-    privileges, error = es_request(connection, '/_security/user/_has_privileges', {
-        'index': [{'names': [target], 'privileges': ['create_doc', 'auto_configure', 'create_index']}],
-    })
-    flags = (privileges or {}).get('index', {}).get(target, {})
-    if error is not None or not flags.get('create_doc') or not (flags.get('auto_configure') or flags.get('create_index')):
-        return f'无法确认 Filebeat 账号具备新索引的写入与自动创建权限（{error or "权限不足"}）'
-    cluster, error = es_request(connection, '/_cluster/state/blocks?filter_path=blocks.global')
-    if error is not None or any(set(block.get('levels', ())) & {'write', 'metadata_write'}
-                                for block in cluster.get('blocks', {}).get('global', {}).values()):
-        return f'无法排除 ES 集群写入或元数据限制（{error or "集群存在限制"}）'
-    resolved, error = es_request(connection, f'/_resolve/index/{index}?expand_wildcards=all')
-    if error not in (None, 404) or (resolved or {}).get('aliases'):
-        return f'无法确认新写入目标不是已有别名（{error or "存在同名别名"}）'
-    if any((resolved or {}).get(key) for key in ('indices', 'data_streams')):
-        health, error = es_request(connection, f'/_cluster/health/{index}?level=indices&timeout=3s')
-        if error is not None or health.get('timed_out') or health.get('status') not in ('green', 'yellow'):
-            return f'已存在的恢复目标主分片未确认就绪（{error or "健康检查未通过"}）'
-        settings, error = es_request(connection, f'/{index}/_settings?flat_settings=true&filter_path=*.settings.index.blocks.*')
-        if error is not None or any(str(item.get('settings', {}).get(f'index.blocks.{block}')).lower() == 'true'
-                                    for item in settings.values() for block in ('write', 'read_only', 'read_only_allow_delete')):
-            return f'无法排除已有恢复目标的写入限制（{error or "索引存在写入限制"}）'
-    return None
-
-
-def repair_filebeat_default(connection, exported, es, config_path, options, apply):
+def report_filebeat_default(connection, exported, es):
     section('Filebeat 默认索引检查')
     index = default_filebeat_target(es)
     if index is None:
@@ -758,43 +632,13 @@ def repair_filebeat_default(connection, exported, es, config_path, options, appl
     status_line('异常', f'{index} 主分片 {", ".join(map(str, failed))} 损坏或没有有效副本。')
     route = recovery_route(exported, es)
     if route is None:
-        status_line('待确认', '无法推断本机索引前缀。请按现有模板选择恢复索引，并在 indices 末尾追加无条件规则。')
+        status_line('待确认', '无法推断本机索引前缀。请按现有模板选择恢复索引，再在 ES 主机运行 --es-reroute。')
         return 1
     target = route.replace(MONTH_PATTERN, datetime.now(timezone.utc).strftime('%Y.%m'))
-    print(f'  在 {config_path} 的 output.elasticsearch.indices 末尾追加：')
-    print(f'    - index: "{route}"')
-    print('  保留现有条件路由和旧索引；只切换本机未匹配事件的后续写入。历史数据优先从快照或健康离线副本恢复。')
-    preflight = filebeat_recovery_preflight(connection, target)
-    if preflight:
-        status_line('待确认', f'{preflight}。请管理员核对模板、写入权限和 ES 数据盘，再备份配置并手动追加。')
-        print('  filebeat test config -e 校验通过后，再重启 filebeat.service。')
-        return 1 if apply else 0
-    if not apply or not sys.stdin.isatty():
-        print('  如需只切换本机兜底写入，在 Filebeat 主机终端运行 --filebeat-fallback --apply。')
-        return 0
-    print('  请先确认 ES 数据盘没有持续的 I/O 错误。确认后将备份配置、校验并重启本机 Filebeat。')
-    if not confirm_repair('已确认数据盘状态，切换本机 Filebeat 未匹配事件？'):
-        print('  已跳过 Filebeat 写入切换。')
-        return 0
-    process, paths = filebeat_process()
-    live_config = Path(paths.get('--path.config', '/etc/filebeat')) / paths.get('-c', 'filebeat.yml')
-    if process is None or live_config.resolve() != config_path.resolve():
-        status_line('待确认', '未确认运行中的 Filebeat 正在使用这份配置，跳过自动切换。')
-        return 1
-    latest, error = primary_allocation(connection, index, failed[0])
-    if error is not None or not lost_primary(latest):
-        status_line('待确认', '默认索引的主分片已恢复或无法复核，跳过 Filebeat 切换。')
-        return 1
-    target = route.replace(MONTH_PATTERN, datetime.now(timezone.utc).strftime('%Y.%m'))
-    preflight = filebeat_recovery_preflight(connection, target)
-    if preflight:
-        status_line('待确认', f'切换前复查未通过：{preflight}。')
-        return 1
-    if not apply_filebeat_route(config_path, options, exported, route):
-        return 1
-    status_line('待确认', 'Filebeat 兜底路由已切换且服务正在运行；尚未验收写入恢复。')
-    print(f'  请立即验收：本脚本 --verify-index {target} --host-id <日志中的本机主机名或ID>')
-    return 0
+    print(f'  建议的 ES 恢复索引：{target}')
+    print(f'  如无健康副本，在 ES 主机运行本脚本 --es-reroute {index} {target} --es-url <ES地址> --host-id <日志中的本机主机名或ID>')
+    print('  先预演，再决定是否加 --apply；不会修改 Filebeat 配置。')
+    return 1
 
 
 def report_kibana_task_indices(connection):
@@ -867,16 +711,16 @@ def filebeat_es_connection(es):
     raise ValueError(f'无法读取 ES 集群健康状态（{last_error}），请核对 ES 地址和监控权限。')
 
 
-def batch_repair(exported, config_path, options, apply):
+def batch_repair(exported, apply):
     es = config_block(config_block(exported, 'output'), 'elasticsearch', 2)
     connection = filebeat_es_connection(es)
     print(f'  Elasticsearch {connection[2]}')
     streams = repair_monitor_streams(connection, apply)
     kibana = report_kibana_task_indices(connection)
     try:
-        filebeat = repair_filebeat_default(connection, exported, es, config_path, options, apply)
+        filebeat = report_filebeat_default(connection, exported, es)
     except (ValueError, OSError) as error:
-        status_line('异常', f'Filebeat 兜底切换未完成：{error}')
+        status_line('异常', f'Filebeat 默认索引检查未完成：{error}')
         filebeat = 1
     return int(bool(streams or kibana or filebeat))
 
@@ -936,7 +780,9 @@ def repair_es_primary(connection, index, apply):
         decision = info.get('can_allocate', '未知')
         print(f'  {index}[{shard}] 主分片 {info.get("current_state", "未知")}，can_allocate={decision}。')
         if lost_primary(info):
-            print('  没有可安全重试的副本。优先找健康离线节点或快照；保留旧索引，必要时在 Filebeat 主机切换兜底写入。')
+            print('  没有可安全重试的副本。请保留旧索引，优先找健康离线节点或快照。')
+            if re.fullmatch(r'filebeat-8\.[0-9]+\.[0-9]+', index):
+                print('  可在 ES 端用 --es-reroute 将指定主机的新写入转到恢复索引，不改 Filebeat 配置。')
             if index.startswith(KIBANA_TASK_INDEX):
                 print('  这是 Kibana 系统索引，核对快照的 kibana 功能状态，先在隔离集群验证。')
             return False
@@ -985,6 +831,135 @@ def repair_es_primary(connection, index, apply):
         return 0
     status_line('待确认', '已提交分配重试，但主分片尚未确认就绪；请稍后只读复查。')
     return 1
+
+
+def reroute_es_filebeat(connection, source, target, host_id, apply):
+    section('Filebeat 应急写入切换（仅修改 ES）')
+    origin, destination = quote(source, safe=''), quote(target, safe='')
+    settings_path = f'/{origin}/_settings?filter_path=*.settings.index.uuid,*.settings.index.*_pipeline'
+    pipeline_id = f'jh-monitor-recovery-{source}'
+    pipeline_path = f'/_ingest/pipeline/{pipeline_id}'
+    cluster_path = '/?filter_path=cluster_name,cluster_uuid'
+    host_literal, source_literal = json.dumps(host_id), json.dumps(source)
+    condition = (f'ctx._index == {source_literal} && ((ctx.host instanceof Map && '
+                 f'(ctx.host.host_id == {host_literal} || ctx.host.name == {host_literal})) || '
+                 f'(ctx.agent instanceof Map && ctx.agent.name == {host_literal}))')
+    pipeline = {'description': 'JH monitor: temporary Filebeat shard recovery', 'processors': [
+        {'reroute': {'if': condition, 'destination': target}},
+    ]}
+
+    def request(path, body=None, **options):
+        response, error = es_request(connection, path, body, **options)
+        if error is not None:
+            raise ValueError(f'{path} 请求失败（{error}）。')
+        return response
+
+    def existing_pipeline():
+        response, error = es_request(connection, pipeline_path)
+        if error == 404:
+            return None
+        if error is not None or response.get(pipeline_id) != pipeline:
+            raise ValueError(f'管道 {pipeline_id} 无法读取或已存在不同定义，不会覆盖。')
+        return response[pipeline_id]
+
+    def source_settings():
+        settings = request(settings_path).get(source, {}).get('settings', {}).get('index', {})
+        if not settings.get('uuid') or settings.get('final_pipeline', '_none') != '_none':
+            raise ValueError('未确认旧索引身份，或存在 final pipeline；不会更改原有处理链。')
+        if settings.get('default_pipeline', '_none') not in ('_none', pipeline_id):
+            raise ValueError('旧索引已有其他 default pipeline，不会覆盖。')
+        return settings
+
+    def destination_exists():
+        item = request(f'/_resolve/index/{destination}?expand_wildcards=all&ignore_unavailable=true')
+        if item.get('aliases') or item.get('data_streams') or any(
+            row.get('name') != target or row.get('data_stream') or 'closed' in row.get('attributes', [])
+            for row in item.get('indices', [])
+        ):
+            raise ValueError('恢复目标必须是可写的独立索引，不能是别名、数据流或关闭的索引。')
+        return bool(item.get('indices'))
+
+    def check_destination():
+        info = write_index_health(connection, target) or {}
+        if info.get('status') not in ('green', 'yellow'):
+            raise ValueError('恢复索引主分片尚未就绪，不会启用转发。')
+        settings = request(f'/{destination}/_settings?filter_path=*.settings.index.blocks.*')
+        blocks = settings.get(target, {}).get('settings', {}).get('index', {}).get('blocks', {})
+        if any(str(blocks.get(key)).lower() == 'true' for key in ('write', 'read_only', 'read_only_allow_delete', 'metadata')):
+            raise ValueError('恢复索引禁止写入，不会启用转发。')
+
+    cluster = request(cluster_path)
+    uuid = cluster.get('cluster_uuid')
+    if uuid in (None, '', '_na_'):
+        raise ValueError('无法确认 ES 集群身份。')
+    print(f'  ES {connection[2]}，集群 {cluster.get("cluster_name", "未知")}，UUID {uuid}')
+    resolved = request(f'/_resolve/index/{origin}?expand_wildcards=all')
+    if not any(item.get('name') == source and not item.get('data_stream') and 'closed' not in item.get('attributes', [])
+               for item in resolved.get('indices', [])):
+        raise ValueError('旧写入目标不是开放的独立索引，请按实际写入目标另行处理。')
+    initial_settings = source_settings()
+    existing = existing_pipeline()
+    if initial_settings.get('default_pipeline') == pipeline_id:
+        if existing is None or not destination_exists():
+            raise ValueError('旧索引已引用恢复管道，但管道或目标索引缺失，请人工核对。')
+        check_destination()
+        status_line('待确认', 'ES 转发已配置；请在 Filebeat 主机验收实际写入。')
+        return 0
+
+    def confirm_lost_primary():
+        if (write_index_health(connection, source) or {}).get('status') != 'red':
+            return False
+        for shard in unavailable_primaries(connection, source) or []:
+            allocation, error = primary_allocation(connection, source, shard)
+            if error is None and lost_primary(allocation):
+                return True
+        return False
+
+    if not confirm_lost_primary():
+        raise ValueError('未确认旧索引主分片损坏或无有效副本，不会切换。')
+    exists = destination_exists()
+    if exists:
+        check_destination()
+    else:
+        template = request(f'/_index_template/_simulate_index/{destination}', method='POST')
+        if 'template' not in template or template.get('data_stream') is not None:
+            raise ValueError('未确认恢复索引匹配独立索引模板，不会自动创建。')
+    simulation = request('/_ingest/pipeline/_simulate', {'pipeline': pipeline, 'docs': [
+        {'_index': source, '_source': {'host': {'host_id': host_id}}},
+        {'_index': source, '_source': {}},
+        {'_index': target, '_source': {'host': {'host_id': host_id}}},
+    ]})
+    if [result.get('doc', {}).get('_index') for result in simulation.get('docs', [])] != [target, source, target]:
+        raise ValueError('预演未确认只有指定来源和主机被转发；未更改 ES。')
+    print(f'  预演通过：{source} 中主机 {host_id} → {target}；其他路由不变。')
+    print('  仅处理未显式指定 pipeline 的写入。先确认该主机的 Filebeat 写入账号在原目标和恢复目标都具备相应写入权限。')
+    print('  保留旧索引及数据；不会修改或重启 Filebeat。旧索引仍可能为 red。')
+    if not apply:
+        print('  加 --apply 后，确认无持续磁盘 I/O 错误和目标写入权限，再交互启用。')
+        return 1
+    if not confirm_repair('已确认 ES 数据盘和 Filebeat 写入权限，启用以上转发？'):
+        print('  已跳过，未改动配置。')
+        return 1
+    if request(cluster_path).get('cluster_uuid') != uuid or source_settings() != initial_settings or not confirm_lost_primary():
+        raise ValueError('集群或旧索引状态已变化，不会启用转发。')
+    if not destination_exists():
+        created = request(f'/{destination}?wait_for_active_shards=1&timeout=20s', {}, method='PUT', timeout=25)
+        if not created.get('acknowledged') or not created.get('shards_acknowledged'):
+            raise ValueError('恢复索引创建结果未确认，先检查目标，不要盲目重试。')
+    check_destination()
+    if existing_pipeline() is None:
+        if not request(pipeline_path, pipeline, method='PUT', timeout=15).get('acknowledged'):
+            raise ValueError('恢复管道创建结果未确认，未启用转发。')
+    if source_settings() != initial_settings:
+        raise ValueError('旧索引设置已变化，未启用转发；恢复索引和管道可能已创建。')
+    print(f'  如需关闭转发，先核对 index.default_pipeline 仍为 {pipeline_id}，再在 ES 执行：')
+    print(f'    PUT /{source}/_settings {{"index.default_pipeline":null}}（新旧索引均保留）')
+    result = request(f'/{origin}/_settings', {'index.default_pipeline': pipeline_id}, method='PUT', timeout=15)
+    if not result.get('acknowledged') or source_settings().get('default_pipeline') != pipeline_id:
+        raise ValueError('切换设置未确认，请先查询旧索引的 index.default_pipeline。')
+    status_line('待确认', 'ES 端转发已启用，Filebeat 配置未变；写入恢复尚待验收。')
+    print(f'  在 Filebeat 主机运行本脚本 --verify-index {target} --host-id {host_id}')
+    return 0
 
 
 def verify_filebeat_recovery(connection, index, host_id, log_dir, seconds):
@@ -1155,8 +1130,8 @@ def bulk_item_summary(message):
 
 def shard_repair_steps(connection, index):
     if re.fullmatch(r'filebeat-8\.[0-9]+\.[0-9]+', index):
-        return [f'检查 {index} 是否为本机 Filebeat 的独立默认索引，并查看匹配模板的兜底规则。\n'
-                '在 Filebeat 主机运行本脚本 --batch-repair；需要切换时再加 --apply。']
+        return [f'在 ES 主机用 --es-primary {index} 检查健康副本；若没有健康副本，可用 --es-reroute '
+                '将指定主机的新写入转到恢复索引，不改 Filebeat 配置。']
     if index == KIBANA_TASK_INDEX or index.startswith(KIBANA_TASK_INDEX + '_'):
         return [f'{index} 是 Kibana 任务索引。核对任务别名、健康副本和包含 kibana 功能状态的快照；'
                 '不要按普通日志索引 rollover。']
@@ -1587,32 +1562,43 @@ def main():
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument('--batch-repair', action='store_true', help='检查监控数据流、Filebeat 默认索引和 Kibana 任务索引')
     modes.add_argument('--es-primary', metavar='INDEX', help='在 ES 主机检查指定实际索引的主分片，不依赖 Filebeat')
-    modes.add_argument('--filebeat-fallback', action='store_true', help='只检查本机 Filebeat 默认索引和兜底切换，不处理其他数据流')
+    modes.add_argument('--es-reroute', metavar=('SOURCE', 'TARGET'), nargs=2,
+                       help='仅在 ES 端将指定主机写入损坏 Filebeat 8.x 索引的日志转到恢复索引')
+    modes.add_argument('--filebeat-fallback', action='store_true', help='只读检查本机 Filebeat 默认索引')
     modes.add_argument('--verify-index', metavar='INDEX', help='在 Filebeat 主机验收，指定实际索引或以 * 结尾的索引前缀')
     parser.add_argument('--apply', action='store_true', help='在相应修复模式下，交互确认后重试分配或切换写入')
-    parser.add_argument('--es-url', help='--es-primary 使用的 ES 地址，例如 http://127.0.0.1:9200')
-    parser.add_argument('--es-user', help='--es-primary 使用的 ES 用户，密码交互输入；也可用 ES_API_KEY 环境变量鉴权')
-    parser.add_argument('--es-ca', type=Path, help='--es-primary 使用的 HTTPS CA 证书文件')
-    parser.add_argument('--host-id', help='--verify-index 查询的 host.host_id、host.name 或 agent.name')
+    parser.add_argument('--es-url', help='ES 端模式使用的地址，例如 http://127.0.0.1:9200')
+    parser.add_argument('--es-user', help='ES 端模式使用的用户，密码交互输入；也可用 ES_API_KEY 环境变量鉴权')
+    parser.add_argument('--es-ca', type=Path, help='ES 端模式使用的 HTTPS CA 证书文件')
+    parser.add_argument('--host-id', help='--verify-index 或 --es-reroute 使用的 host.host_id、host.name 或 agent.name')
     parser.add_argument('--wait-seconds', type=int, default=None, help='--verify-index 观察时长，默认 120 秒，范围 30–600 秒')
     args = parser.parse_args()
-    if args.apply and not (args.batch_repair or args.es_primary or args.filebeat_fallback):
-        parser.error('--apply 需要和 --batch-repair、--es-primary 或 --filebeat-fallback 一起使用')
+    if args.apply and not (args.batch_repair or args.es_primary or args.es_reroute):
+        parser.error('--apply 需要和 --batch-repair、--es-primary 或 --es-reroute 一起使用；不会修改 Filebeat 配置')
     if args.es_primary:
         if not args.es_url or not re.fullmatch(r'[a-z0-9._-]{1,255}', args.es_primary) or args.es_primary in ('.', '..', '_all'):
             parser.error('--es-primary 需要 --es-url 和单个实际索引名，不支持通配符或 _all')
+    elif args.es_reroute:
+        source, target = args.es_reroute
+        if (not args.es_url or not args.host_id or not re.fullmatch(r'[a-zA-Z0-9._-]{1,255}', args.host_id)
+                or not re.fullmatch(r'filebeat-8\.[0-9]+\.[0-9]+', source)
+                or not re.fullmatch(r'host-(?:pve|debian)-[a-z0-9-]+-filebeat-recovery-[0-9]{4}\.(?:0[1-9]|1[0-2])', target)):
+            parser.error('--es-reroute 需要 Filebeat 8.x 旧索引、具体主机恢复索引（host-…-filebeat-recovery-YYYY.MM）、--es-url 和 --host-id')
     elif args.es_url or args.es_user or args.es_ca:
-        parser.error('--es-url、--es-user、--es-ca 仅用于 --es-primary')
+        parser.error('--es-url、--es-user、--es-ca 仅用于 ES 端模式')
     if args.verify_index:
         if not args.host_id or not re.fullmatch(r'[a-z0-9._-]{1,255}\*?', args.verify_index) or args.verify_index in ('.', '..', '_all'):
             parser.error('--verify-index 需要指定单个索引或以 * 结尾的前缀，以及 --host-id')
         if args.wait_seconds is not None and not 30 <= args.wait_seconds <= 600:
             parser.error('--wait-seconds 范围为 30–600 秒')
-    elif args.host_id is not None or args.wait_seconds is not None:
-        parser.error('--host-id 和 --wait-seconds 仅用于 --verify-index')
-    if args.es_primary:
+    elif args.wait_seconds is not None or (args.host_id is not None and not args.es_reroute):
+        parser.error('--wait-seconds 仅用于 --verify-index；--host-id 也可用于 --es-reroute')
+    if args.es_primary or args.es_reroute:
         try:
-            return repair_es_primary(direct_es_connection(args.es_url, args.es_user, args.es_ca), args.es_primary, args.apply)
+            connection = direct_es_connection(args.es_url, args.es_user, args.es_ca)
+            if args.es_primary:
+                return repair_es_primary(connection, args.es_primary, args.apply)
+            return reroute_es_filebeat(connection, *args.es_reroute, args.host_id, args.apply)
         except (ValueError, OSError, EOFError) as error:
             status_line('异常', str(error) or '无法读取 ES 登录信息。')
             return 1
@@ -1637,10 +1623,10 @@ def main():
             return 1
         try:
             if args.batch_repair:
-                return batch_repair(exported, config, beat_options, args.apply)
+                return batch_repair(exported, args.apply)
             es = config_block(config_block(exported, 'output'), 'elasticsearch', 2)
             if args.filebeat_fallback:
-                return repair_filebeat_default(filebeat_es_connection(es), exported, es, config, beat_options, args.apply)
+                return report_filebeat_default(filebeat_es_connection(es), exported, es)
             connection = filebeat_es_connection(es)
             log_dir = Path(paths.get('--path.logs', '/var/log/filebeat'))
             return verify_filebeat_recovery(connection, args.verify_index, args.host_id, log_dir, args.wait_seconds or 120)
